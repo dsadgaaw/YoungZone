@@ -91,13 +91,13 @@ test('Luồng đầy đủ: Đăng nhập -> Cài đặt -> Kho -> Voucher -> Đ
   assert.equal(yzReloaded.auth.isAuthenticated(), true);
   assert.equal(yzReloaded.auth.getCurrentUser().username, 'admin');
 
-  // 2. Cấu hình số dư đầu kỳ = 5.000.000đ, tỷ giá = 3.650đ
+  // 2. Cấu hình tỷ giá = 3.650đ & ghi nhận vốn góp ban đầu 5.000.000đ (youngzone_funds)
   await yz.settings.update({
-    openingBalance: 5000000,
     exchangeRate: 3650,
     shopPhone: '0909123456',
     bank: { code: 'VCB', account: '1234567890', owner: 'YOUNGZONE SHOP' }
   });
+  await yz.funds.add({ person: 'Quỹ đầu kỳ', amount: 5000000, desc: 'Vốn góp ban đầu' });
   assert.equal(yz.getState().balance, 5000000);
 
   // 3. Tạo danh mục & nhập kho 5 cái áo (100¥ + 10¥ ship TQ = 401.500đ/cái -> bán 580.000đ)
@@ -117,8 +117,8 @@ test('Luồng đầy đủ: Đăng nhập -> Cài đặt -> Kho -> Voucher -> Đ
   assert.equal(inv.sell, 580000);
   assert.equal(inv.link, 'https://detail.1688.com/offer/12345.html');
   assert.equal(inv.platform, '1688');
-  // Số dư sau khi nhập 5 cái: 5.000.000 - (5 * 401.500 = 2.007.500) = 2.992.500đ
-  assert.equal(yz.getState().balance, 2992500);
+  // Công thức mới KHÔNG cộng trùng kho vào Tiền hàng đã đặt của đơn -> số dư vẫn giữ 5.000.000đ trước khi có đơn
+  assert.equal(yz.getState().balance, 5000000);
 
   // 4. Tạo voucher giảm 10% tối đa 50.000đ, giới hạn 1 lượt
   const voucher = await yz.catalog.createVoucher({
@@ -164,8 +164,8 @@ test('Luồng đầy đủ: Đăng nhập -> Cài đặt -> Kho -> Voucher -> Đ
   assert.equal(yz.catalog.getInventoryById(inv.id).qty, 3);
   // Voucher đã dùng 1/1
   assert.equal(yz.catalog.findVoucherByCode('YZ10').used, 1);
-  // Số dư: 2.992.500 + 1.110.000 = 4.102.500đ
-  assert.equal(yz.getState().balance, 4102500);
+  // Vốn có sẵn = Thu chưa hoàn thành (1.110.000) + Vốn góp (5.000.000) - Tiền hàng đặt của đơn (803.000) = 5.307.000đ
+  assert.equal(yz.getState().balance, 5307000);
 
   // Thử đặt thêm 4 cái (chỉ còn 3) -> phải báo lỗi không đủ tồn kho
   await assert.rejects(
@@ -237,49 +237,45 @@ test('Luồng đầy đủ: Đăng nhập -> Cài đặt -> Kho -> Voucher -> Đ
   assert.equal(postedGal.link, 'https://m.tb.cn/h.drip999');
   assert.equal(postedGal.sourceUrl, 'https://m.tb.cn/h.drip999');
 
-  // 11. Kiểm tra Vốn góp (youngzone_funds) & Công thức Vốn có sẵn = Thu đơn + Vốn - Hàng đã đặt + Phát sinh
+  // 11. Kiểm tra Vốn góp (youngzone_funds) & Công thức Vốn có sẵn mới
   const f1 = await yz.funds.add({ person: 'Khôi', amount: 3000000, desc: 'Góp vốn đợt 1' });
   await yz.funds.update(f1.id, { amount: 3500000 });
-  await yz.settings.addBalanceAdjustment(200000, 'Thưởng sàn / tiền phát sinh');
-  // Mô phỏng rút 500k ở youngzone_withdraws
-  await yz.db.set('youngzone_withdraws/W1', { amount: 500000, desc: 'Rút tiền mặt' });
 
   const stNow = yz.getState();
   const bd = stNow.balanceBreakdown;
-  assert.equal(bd.totalContributedCapital, 3500000);
-  assert.equal(bd.fundCount, 1);
-  assert.equal(bd.capitalAmount, 5000000 + 3500000); // initialCapital 5tr + totalContributedCapital 3.5tr
-  // Kiểm tra đúng công thức calculateYoungZoneBalances:
-  // availableCapital = totalCollectedFromOrders + capitalAmount - totalOrderedGoodsCost + totalAdjustment
-  // accountBalance = availableCapital (withdraws đã được tính trong totalAdjustment với type: 'withdraw')
+  assert.equal(bd.totalContributedCapital, 5000000 + 3500000); // 5tr ban đầu + 3.5tr Khôi
+  assert.equal(bd.fundCount, 2);
+  // Công thức bắt buộc:
+  // Vốn có sẵn = Thu đơn đã hoàn thành + Cọc/COD đơn chưa hoàn thành + Vốn đã góp - Tiền hàng đã đặt tất cả các đơn
   const expectedAvailable = Math.round(
-    bd.totalCollectedFromOrders + bd.capitalAmount - bd.totalOrderedGoodsCost + bd.totalAdjustment
+    bd.completedOrdersCollected +
+      bd.incompleteOrdersCollected +
+      bd.totalContributedCapital -
+      bd.totalOrderedGoodsCost
   );
   assert.equal(stNow.availableCapital, expectedAvailable);
   assert.equal(stNow.balance, expectedAvailable);
 
-  // Kiểm tra trực tiếp hàm Finance.calculateYoungZoneBalances (chống cộng trùng giữa orders và inventory)
+  // Kiểm tra trực tiếp hàm Finance.calculateYoungZoneBalances & chỉ số Tổng tất cả các đơn hàng
   const direct = Finance.calculateYoungZoneBalances({
     funds: { f1: { amount: 2000000 }, f2: { value: 1500000 } },
     orders: [
-      { status: 'done', collectedAmount: 1000000, items: [{ source: 'inventory', qty: 1, cost: 350000 }] },
-      { status: 'done', collectedAmount: 600000, items: [{ source: 'posted', qty: 1, cost: 400000 }] },
-      { status: 'cancelled', collectedAmount: 999999, importCostTotal: 500000 }
-    ],
-    // Lô kho chỉ tính totalCost / importTotal / importedQty (350k*2 + 20k = 720k); đơn từ kho KHÔNG bị cộng trùng!
-    // Tổng tiền hàng đã đặt = 400k (đơn posted) + 720k (lô kho) = 1.120.000đ
-    inventory: [{ importedQty: 2, cost: 350000, cnShip: 20000 }],
-    adjustments: [{ amount: 100000 }, { amount: 250000, type: 'withdraw' }],
-    initialCapital: 500000
+      { status: 'done', items: [{ qty: 1, price: 1000000, cost: 600000 }], paid: 1000000 },
+      { status: 'ordered', items: [{ qty: 2, price: 450000, cost: 250000 }], paid: 300000 },
+      { status: 'cancelled', items: [{ qty: 1, price: 999000, cost: 500000 }], paid: 0 }
+    ]
   });
   assert.equal(direct.totalContributedCapital, 3500000);
   assert.equal(direct.fundCount, 2);
-  assert.equal(direct.capitalAmount, 4000000);
-  assert.equal(direct.totalCollectedFromOrders, 1600000);
-  assert.equal(direct.totalOrderedGoodsCost, 1120000);
-  assert.equal(direct.totalAdjustment, -150000);
-  assert.equal(direct.availableCapital, 4330000);
-  assert.equal(direct.accountBalance, 4330000);
+  assert.equal(direct.completedOrdersCollected, 1000000);
+  assert.equal(direct.incompleteOrdersCollected, 300000);
+  assert.equal(direct.totalOrderedGoodsCost, 600000 + 500000); // 1.100.000đ
+  assert.equal(direct.allOrdersCount, 2);
+  assert.equal(direct.cancelledOrdersCount, 1);
+  assert.equal(direct.allOrdersTotalValue, 1900000); // 1.000.000 + 900.000 (loại trừ đơn hủy)
+  // Vốn có sẵn = 1.000.000 + 300.000 + 3.500.000 - 1.100.000 = 3.700.000đ
+  assert.equal(direct.availableCapital, 3700000);
+  assert.equal(direct.accountBalance, 3700000);
 
   // Kiểm tra parse ngày linh hoạt & phân bổ đúng tháng (không dồn về tháng 12)
   assert.equal(Utils.monthKey('15/08/2026'), '2026-08');

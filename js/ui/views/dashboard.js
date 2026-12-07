@@ -96,18 +96,19 @@
       const stat = (label, value, sub, extraCls = '') =>
         `<div class="stat ${extraCls}"><small>${label}</small><b>${value}</b>${sub ? `<span>${sub}</span>` : ''}</div>`;
 
+      const cancelNote = b.cancelledOrdersCount > 0 ? ` · Đã trừ ${b.cancelledOrdersCount} đơn hủy` : ' · Toàn bộ đơn hợp lệ';
       $('#dashCards').innerHTML = [
         stat('Số dư tài khoản', U.formatVnd(dash.balance), 'Khớp vốn có sẵn', 'stat-hero'),
-        stat('Vốn có sẵn', U.formatVnd(dash.availableCapital), 'Thu + Vốn − Hàng đặt + Phát sinh', 'stat-accent'),
-        stat('Vốn góp', U.formatVnd(b.totalContributedCapital), `${b.fundCount} khoản${b.openingBalance ? ` · Đầu kỳ ${UI.shortMoney(b.openingBalance)}` : ''}`),
-        stat('Doanh thu', U.formatVnd(dash.revenue), `${dash.recognizedOrders} đơn ghi nhận`),
-        stat('Lãi thực tế', U.formatVnd(dash.netProfit), dash.loss > 0 ? `Lãi ${UI.shortMoney(dash.grossProfit)} · Lỗ ${UI.shortMoney(dash.loss)}` : 'Không có đơn lỗ'),
-        stat('Vốn nhập', U.formatVnd(dash.capital), 'Giá nhập + ship nội địa TQ'),
-        stat('Đã thu (kỳ)', U.formatVnd(dash.collectedCash), `Còn COD ${UI.shortMoney(dash.receivableCash)}`),
+        stat('Vốn có sẵn', U.formatVnd(dash.availableCapital), 'Thu hoàn thành + Cọc/COD + Vốn góp − Hàng đặt', 'stat-accent'),
+        stat('Tổng tất cả các đơn hàng', U.formatVnd(b.allOrdersTotalValue), `${b.allOrdersCount} đơn${cancelNote}`),
+        stat('Vốn đã góp', U.formatVnd(b.totalContributedCapital), `${b.fundCount} khoản góp (youngzone_funds)`),
+        stat('Doanh thu (kỳ)', U.formatVnd(dash.revenue), `${dash.recognizedOrders} đơn ghi nhận`),
+        stat('Lãi thực tế (kỳ)', U.formatVnd(dash.netProfit), dash.loss > 0 ? `Lãi ${UI.shortMoney(dash.grossProfit)} · Lỗ ${UI.shortMoney(dash.loss)}` : 'Không có đơn lỗ'),
+        stat('Vốn nhập (kỳ)', U.formatVnd(dash.capital), 'Giá nhập + ship nội địa TQ'),
         stat('Tồn kho', U.formatVnd(dash.inventoryValue), `${dash.inventoryUnits} sp · ${dash.lowStockCount} sắp hết`)
       ].join('');
 
-      // Phân rã công thức Vốn có sẵn & Số dư tài khoản (từ calculateYoungZoneBalances)
+      // Phân rã công thức Vốn có sẵn & Số dư tài khoản (đúng 4 thành phần)
       const kv = (label, val, sign = '') => {
         const cls = sign === '-' || val < 0 ? 'neg' : sign === '+' && val > 0 ? 'pos' : '';
         const prefix = sign === '-' && val > 0 ? '−' : sign === '+' && val > 0 ? '+' : '';
@@ -115,10 +116,10 @@
       };
 
       $('#dashBalance').innerHTML = `
-        ${kv('Thu từ tất cả đơn', b.totalCollectedFromOrders, '+')}
-        ${kv('Tổng vốn góp & đầu kỳ', b.capitalAmount, '+')}
-        ${kv('Tiền hàng đã đặt', b.totalOrderedGoodsCost, '-')}
-        ${kv('Phát sinh / Rút / Phí', b.totalAdjustment, b.totalAdjustment >= 0 ? '+' : '-')}
+        ${kv(`Thu từ đơn đã hoàn thành (${b.completedOrdersCount} đơn)`, b.completedOrdersCollected, '+')}
+        ${kv(`Cọc / COD đơn chưa hoàn thành (${b.incompleteOrdersCount} đơn)`, b.incompleteOrdersCollected, '+')}
+        ${kv(`Tiền vốn đã góp (${b.fundCount} khoản)`, b.totalContributedCapital, '+')}
+        ${kv(`Tiền hàng đã đặt tất cả các đơn (${b.allOrdersCount} đơn)`, b.totalOrderedGoodsCost, '-')}
         <div class="kv total"><span>= Vốn có sẵn</span><b class="${dash.availableCapital < 0 ? 'neg' : 'pos'}">${U.formatVnd(dash.availableCapital)}</b></div>
         <div class="kv total" style="border-top-style:dashed"><span>= Số dư tài khoản</span><b class="${dash.balance < 0 ? 'neg' : ''}">${U.formatVnd(dash.balance)}</b></div>`;
 

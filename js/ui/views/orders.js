@@ -79,9 +79,11 @@
         profit += fin.profit;
       });
 
+      const bd = st.balanceBreakdown || {};
+      const cancelTxt = bd.cancelledOrdersCount > 0 ? ` (đã trừ ${bd.cancelledOrdersCount} hủy)` : '';
       $('#orderSummary').innerHTML = `
-        <span>Hiển thị <b>${rows.length}</b> đơn</span>
-        <span>Tổng <b>${U.formatVnd(total)}</b></span>
+        <span>Tổng tất cả đơn hợp lệ: <b>${bd.allOrdersCount || 0} đơn · ${U.formatVnd(bd.allOrdersTotalValue || 0)}</b>${cancelTxt}</span>
+        <span>Đang lọc: <b>${rows.length}</b> đơn · <b>${U.formatVnd(total)}</b></span>
         <span>Còn COD <b>${U.formatVnd(remaining)}</b></span>
         <span>Lãi <b>${U.formatVnd(profit)}</b></span>`;
 

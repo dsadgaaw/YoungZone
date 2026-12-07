@@ -297,14 +297,17 @@
    * @returns {{ balance: number, breakdown: object }}
    */
   /**
-   * Hàm tính chuẩn hóa Vốn góp, Vốn có sẵn và Số dư tài khoản (làm tròn số nguyên VND bằng Math.round).
+   * Hàm tính chuẩn hóa Vốn góp, Vốn có sẵn, Số dư tài khoản & Tổng tất cả các đơn hàng
+   * (làm tròn số nguyên VND bằng Math.round, chống cộng trùng):
+   *
+   *   Vốn có sẵn = Tiền đã thu của tất cả các đơn đã hoàn thành
+   *              + Tiền cọc / COD đã thu của tất cả các đơn chưa hoàn thành
+   *              + Tiền vốn đã góp (youngzone_funds)
+   *              - Tiền hàng đã đặt của tất cả các đơn (chỉ tính giá vốn nhập, không cộng trùng kho / không gồm lãi hay 50k ship VN)
    */
   Finance.calculateYoungZoneBalances = function calculateYoungZoneBalances({
     funds = [],
-    orders = [],
-    inventory = [],
-    adjustments = [],
-    initialCapital = 0,
+    orders = []
   } = {}) {
     const toList = (val) => (Array.isArray(val) ? val : val && typeof val === 'object' ? Object.values(val) : []);
     const toNum = (v) => {
@@ -316,130 +319,106 @@
     const totalContributedCapital = Math.round(
       fundList.reduce((sum, item) => sum + toNum(item?.amount ?? item?.value ?? 0), 0)
     );
-    const capitalAmount = Math.round(toNum(initialCapital) + totalContributedCapital);
 
     const orderList = toList(orders);
-    const totalCollectedFromOrders = Math.round(
-      orderList.reduce((sum, order) => {
-        if (!order || order.status === 'cancelled' || order.isCancelled) return sum;
-        const collected =
-          order.collectedAmount ??
-          order.paidAmount ??
-          (toNum(order.depositAmount) + toNum(order.codCollectedAmount)) ??
-          0;
-        return sum + toNum(collected);
-      }, 0)
-    );
+    let completedOrdersCollected = 0;
+    let incompleteOrdersCollected = 0;
+    let completedOrdersCount = 0;
+    let incompleteOrdersCount = 0;
+    let cancelledOrdersCount = 0;
+    let allOrdersTotalValue = 0;
+    let totalOrderedGoodsCostRaw = 0;
 
-    // Chống cộng trùng giữa đơn hàng (youngzone_orders) và lô nhập kho (youngzone_inventory):
-    // - Đơn lấy hàng từ kho (source === 'inventory') KHÔNG tính lại vào orderedFromOrders nếu kho đã tính lô nhập.
-    // - Chỉ tính các lô kho thực sự có cờ tính vào số dư (countInBalance !== false và có totalCost/importTotal > 0).
-    // - Tổng tiền hàng đã đặt = vốn hàng đặt trong đơn (không trùng kho) + vốn lô nhập kho mới ghi nhận (nếu có).
-    const orderedFromOrders = orderList.reduce((sum, order) => {
-      if (!order || order.status === 'cancelled' || order.isCancelled) return sum;
+    for (const order of orderList) {
+      if (!order) continue;
+      if (order.status === 'cancelled' || order.isCancelled) {
+        cancelledOrdersCount++;
+        continue;
+      }
+
+      const fin = Finance.calculateOrderFinancials(order);
+      const isDone = order.status === 'done';
+
+      allOrdersTotalValue += fin.total;
+
+      // Tiền thu tách bạch 2 nhóm: đơn đã hoàn thành vs đơn chưa hoàn thành (không cộng trùng)
+      const explicitCollected =
+        order.collectedAmount ??
+        order.paidAmount ??
+        (order.depositAmount != null || order.codCollectedAmount != null
+          ? toNum(order.depositAmount) + toNum(order.codCollectedAmount)
+          : undefined);
+
+      if (isDone) {
+        completedOrdersCount++;
+        const collectedDone = explicitCollected !== undefined ? Math.max(fin.total, toNum(explicitCollected)) : fin.paid;
+        completedOrdersCollected += collectedDone;
+      } else {
+        incompleteOrdersCount++;
+        const collectedPending = explicitCollected !== undefined ? toNum(explicitCollected) : fin.paid;
+        incompleteOrdersCollected += collectedPending;
+      }
+
+      // Tiền hàng đã đặt của tất cả các đơn (chỉ lấy giá vốn nhập, không cộng trùng kho, không gồm lãi hay 50k ship VN)
+      let orderGoodsCost = 0;
       if (Array.isArray(order.items) && order.items.length > 0) {
-        const nonInvCost = order.items
-          .filter((it) => it && it.source !== 'inventory')
-          .reduce((s, it) => s + toNum(it.qty ?? 1) * toNum(it.cost ?? it.unitImportCost ?? 0), 0);
-        return sum + nonInvCost;
+        orderGoodsCost = order.items.reduce(
+          (s, it) => s + Math.max(0, toNum(it?.qty ?? 1)) * Math.max(0, toNum(it?.cost ?? it?.unitImportCost ?? 0)),
+          0
+        );
+      } else {
+        orderGoodsCost = Math.max(
+          0,
+          toNum(order.importCostTotal ?? order.totalImportCost ?? order.costTotal ?? order.cogs ?? order.cost ?? 0)
+        );
       }
-      const orderCost = toNum(order.importCostTotal ?? order.totalImportCost ?? order.costTotal ?? 0);
-      return sum + orderCost;
-    }, 0);
+      totalOrderedGoodsCostRaw += orderGoodsCost;
+    }
 
-    const orderedFromInventory = toList(inventory).reduce((sum, batch) => {
-      if (!batch || batch.countInBalance === false) return sum;
-      // Chỉ tính lô kho có ghi nhận tổng chi nhập thực tế (importTotal / totalCost) để tránh nhân tồn kho cũ gây âm
-      if (batch.totalCost != null) return sum + Math.max(0, toNum(batch.totalCost));
-      if (batch.importTotal != null) return sum + Math.max(0, toNum(batch.importTotal));
-      if (batch.importedQty != null) {
-        const qty = toNum(batch.importedQty);
-        const unitCost = toNum(batch.unitImportCost ?? batch.importPriceVnd ?? batch.cost ?? 0);
-        const cnShip = toNum(batch.cnShipFeeVnd ?? batch.cnShip ?? 0);
-        return sum + Math.max(0, qty * unitCost + cnShip);
-      }
-      return sum;
-    }, 0);
-
-    const totalOrderedGoodsCost = Math.round(orderedFromOrders + orderedFromInventory);
-
-    const adjList = toList(adjustments);
-    const totalAdjustment = Math.round(
-      adjList.reduce((sum, item) => {
-        if (!item) return sum;
-        const raw = toNum(item.amount ?? item.value ?? 0);
-        if (item.type === 'withdraw' || item.type === 'expense' || item.kind === 'withdraw') {
-          return sum - Math.abs(raw);
-        }
-        return sum + raw;
-      }, 0)
-    );
+    completedOrdersCollected = Math.round(completedOrdersCollected);
+    incompleteOrdersCollected = Math.round(incompleteOrdersCollected);
+    const totalCollectedFromOrders = Math.round(completedOrdersCollected + incompleteOrdersCollected);
+    const totalOrderedGoodsCost = Math.round(totalOrderedGoodsCostRaw);
+    const allOrdersCount = completedOrdersCount + incompleteOrdersCount;
+    allOrdersTotalValue = Math.round(allOrdersTotalValue);
 
     const availableCapital = Math.round(
-      totalCollectedFromOrders + capitalAmount - totalOrderedGoodsCost + totalAdjustment
+      completedOrdersCollected +
+        incompleteOrdersCollected +
+        totalContributedCapital -
+        totalOrderedGoodsCost
     );
     const accountBalance = Math.round(availableCapital);
 
     return {
       totalContributedCapital,
       fundCount: fundList.length,
-      capitalAmount,
+      capitalAmount: totalContributedCapital,
+      completedOrdersCollected,
+      incompleteOrdersCollected,
+      completedOrdersCount,
+      incompleteOrdersCount,
+      cancelledOrdersCount,
+      allOrdersCount,
+      allOrdersTotalValue,
       totalCollectedFromOrders,
       totalOrderedGoodsCost,
-      totalAdjustment,
       availableCapital,
-      accountBalance,
+      accountBalance
     };
   };
 
   /**
    * Wrapper tính số dư từ `state` của YoungZoneEngine bằng đúng `calculateYoungZoneBalances`.
-   * @param {object} state { settings, orders, inventory, funds, withdraws }
+   * @param {object} state { orders, funds }
    */
   Finance.calculateAccountBalance = function (state) {
-    const s = (state && state.settings) || {};
     const rawOrders = (state && state.orders) || [];
-    const rawInventory = (state && state.inventory) || [];
     const funds = (state && state.funds) || [];
-    const withdraws = (state && state.withdraws) || [];
-
-    // Ánh xạ trường từ đơn hàng nội bộ sang đúng schema của calculateYoungZoneBalances
-    const mappedOrders = rawOrders.map((o) => {
-      if (!o) return o;
-      const fin = Finance.calculateOrderFinancials(o);
-      return {
-        ...o,
-        paidAmount: o.collectedAmount ?? o.paidAmount ?? fin.paid,
-        costTotal: o.importCostTotal ?? o.totalImportCost ?? o.costTotal ?? fin.cogs
-      };
-    });
-
-    // Ánh xạ lô nhập kho (bỏ qua mục đã đánh dấu không tính vào số dư)
-    const mappedInventory = rawInventory
-      .filter((item) => item && item.countInBalance !== false)
-      .map((item) => ({
-        ...item,
-        totalCost: item.totalCost != null ? item.totalCost : (item.importTotal != null ? item.importTotal : undefined)
-      }));
-
-    // Gộp các khoản điều chỉnh thủ công + rút tiền (youngzone_withdraws) + phí phát sinh đơn
-    const manualAdjs = Utils.snapshotToList(s.adjustments);
-    const withdrawAdjs = (Array.isArray(withdraws) ? withdraws : Utils.snapshotToList(withdraws)).map((w) => ({
-      ...w,
-      type: 'withdraw'
-    }));
-    const orderFeeAdjs = rawOrders
-      .filter((o) => o && o.status !== 'cancelled' && !o.isCancelled)
-      .map((o) => Finance.calculateOrderFinancials(o).extraFee)
-      .filter((fee) => fee > 0)
-      .map((fee) => ({ amount: fee, type: 'expense' }));
 
     const result = Finance.calculateYoungZoneBalances({
       funds,
-      orders: mappedOrders,
-      inventory: mappedInventory,
-      adjustments: [...manualAdjs, ...withdrawAdjs, ...orderFeeAdjs],
-      initialCapital: Utils.toNumber(s.openingBalance, 0)
+      orders: rawOrders
     });
 
     return {
@@ -450,12 +429,10 @@
       fundCount: result.fundCount,
       breakdown: {
         ...result,
-        openingBalance: Math.round(Utils.toNumber(s.openingBalance, 0)),
         fundsTotal: result.totalContributedCapital,
         contributedCapital: result.totalContributedCapital,
         collectedFromOrders: result.totalCollectedFromOrders,
-        orderedGoodsCost: result.totalOrderedGoodsCost,
-        incidentalAmount: result.totalAdjustment
+        orderedGoodsCost: result.totalOrderedGoodsCost
       }
     };
   };
