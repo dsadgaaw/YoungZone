@@ -1,0 +1,7 @@
+# Hệ thống & công cụ cục bộ
+.agents/
+backup/
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
